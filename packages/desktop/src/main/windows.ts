@@ -181,6 +181,48 @@ export function createMainWindow() {
   return win
 }
 
+export function createLoadingWindow() {
+  const mode = tone()
+  const win = new BrowserWindow({
+    width: 920,
+    height: 640,
+    show: false,
+    autoHideMenuBar: true,
+    title: "OpenCode",
+    icon: iconPath(),
+    backgroundColor: backgroundColor ?? defaultBackgroundColor(),
+    ...(process.platform === "darwin"
+      ? {
+          titleBarStyle: "hidden" as const,
+          trafficLightPosition: { x: 12, y: 14 },
+        }
+      : {}),
+    ...(process.platform === "win32"
+      ? {
+          frame: false,
+          titleBarStyle: "hidden" as const,
+          titleBarOverlay: overlay({ mode }),
+        }
+      : {}),
+    webPreferences: {
+      preload: join(root, "../preload/index.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  })
+
+  allowRendererPermissions(win)
+  loadWindow(win, "index.html")
+  wireZoom(win)
+
+  win.once("ready-to-show", () => {
+    win.show()
+  })
+
+  return win
+}
+
 export function registerRendererProtocol() {
   if (protocol.isProtocolHandled(rendererProtocol)) return
 
