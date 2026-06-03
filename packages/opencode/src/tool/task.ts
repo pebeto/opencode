@@ -10,7 +10,7 @@ import { Agent } from "../agent/agent"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
-import { Effect, Exit, Schema, Scope } from "effect"
+import { Cause, Deferred, Effect, Exit, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
@@ -99,6 +99,11 @@ function backgroundMessage(input: {
     `</${tag}>`,
     "</task>",
   ].join("\n")
+}
+
+function errorText(error: unknown) {
+  if (error instanceof Error) return error.message
+  return String(error)
 }
 
 export const TaskTool = Tool.define(
@@ -237,44 +242,82 @@ export const TaskTool = Tool.define(
           .pipe(Effect.ignore, Effect.forkIn(scope, { startImmediately: true }))
       })
 
-      if (yield* background.extend({ id: nextSession.id, run: runTask() })) {
+      const detached = yield* Deferred.make<void>()
+      if (runInBackground) yield* Deferred.succeed(detached, undefined).pipe(Effect.asVoid)
+
+      const extendRun = runTask().pipe(
+        Effect.onInterrupt(() => ops.cancel(nextSession.id)),
+        Effect.tap((text) => inject("completed", text)),
+        Effect.catchCause((cause) =>
+          (Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : inject("error", errorText(Cause.squash(cause))).pipe(Effect.ignore)
+          ).pipe(Effect.andThen(Effect.failCause(cause))),
+        ),
+      )
+
+      const existing = yield* background.get(nextSession.id)
+      if (existing?.status === "running") {
+        if (existing.metadata?.background === true && (yield* background.extend({ id: nextSession.id, run: extendRun }))) {
+          return {
+            title: params.description,
+            metadata: {
+              ...metadata,
+              background: true,
+              jobId: nextSession.id,
+            },
+            output: backgroundUpdateOutput(nextSession.id),
+          }
+        }
+        return yield* Effect.fail(new Error(`Task ${nextSession.id} is already running.`))
+      }
+
+      const info = yield* background.start({
+        id: nextSession.id,
+        type: id,
+        title: params.description,
+        metadata,
+        onPromote: Effect.all(
+          [
+            Deferred.succeed(detached, undefined),
+            ctx.metadata({
+              title: params.description,
+              metadata: { ...metadata, background: true, jobId: nextSession.id },
+            }),
+          ],
+          { discard: true },
+        ),
+        run: runTask().pipe(
+          Effect.onInterrupt(() => ops.cancel(nextSession.id)),
+          Effect.tap((text) =>
+            Deferred.isDone(detached).pipe(Effect.flatMap((done) => (done ? inject("completed", text) : Effect.void))),
+          ),
+          Effect.catchCause((cause) =>
+            (Cause.hasInterruptsOnly(cause)
+              ? Effect.void
+              : Deferred.isDone(detached).pipe(
+                  Effect.flatMap((done) =>
+                    done ? inject("error", errorText(Cause.squash(cause))).pipe(Effect.ignore) : Effect.void,
+                  ),
+                )
+            ).pipe(Effect.andThen(Effect.failCause(cause))),
+          ),
+        ),
+      })
+
+      function backgroundResult() {
         return {
           title: params.description,
           metadata: {
             ...metadata,
             background: true,
-            jobId: nextSession.id,
-          },
-          output: backgroundUpdateOutput(nextSession.id),
-        }
-      }
-
-      if (runInBackground) {
-        const info = yield* background.start({
-          id: nextSession.id,
-          type: id,
-          title: params.description,
-          metadata,
-          run: runTask(),
-        })
-        yield* background.wait({ id: info.id }).pipe(
-          Effect.flatMap((result) => {
-            if (result.info?.status === "completed") return inject("completed", result.info.output ?? "")
-            if (result.info?.status === "error") return inject("error", result.info.error ?? "")
-            return Effect.void
-          }),
-          Effect.forkIn(scope, { startImmediately: true }),
-        )
-
-        return {
-          title: params.description,
-          metadata: {
-            ...metadata,
             jobId: info.id,
           },
           output: backgroundOutput(nextSession.id),
         }
       }
+
+      if (runInBackground) return backgroundResult()
 
       const runCancel = yield* EffectBridge.make()
       const cancel = ops.cancel(nextSession.id)
@@ -289,16 +332,23 @@ export const TaskTool = Tool.define(
         }),
         () =>
           Effect.gen(function* () {
-            const text = yield* runTask()
+            const result = yield* Effect.raceFirst(
+              background.wait({ id: nextSession.id }).pipe(Effect.map((waited) => waited.info)),
+              background.waitForPromotion(nextSession.id),
+            )
+            if (result?.metadata?.background === true) return backgroundResult()
+            if (result?.status === "error") return yield* Effect.fail(new Error(result.error ?? "Task failed"))
+            if (result?.status === "cancelled") return yield* Effect.fail(new Error("Task cancelled"))
             return {
               title: params.description,
               metadata,
-              output: output(nextSession.id, text),
+              output: output(nextSession.id, result?.output ?? ""),
             }
           }),
         (_, exit) =>
           Effect.gen(function* () {
-            if (Exit.hasInterrupts(exit)) yield* cancel
+            if (Exit.hasInterrupts(exit))
+              yield* Effect.all([cancel, background.cancel(nextSession.id)], { discard: true })
           }).pipe(
             Effect.ensuring(
               Effect.sync(() => {
